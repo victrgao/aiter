@@ -35,7 +35,6 @@ import argparse
 import csv
 import hashlib
 import json
-import math
 import os
 import platform
 import statistics
@@ -51,7 +50,7 @@ import aiter
 from aiter import dtypes
 from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.attention import pa_decode_bf16_kv_cache, pa_decode_bf16_kv_offsets
-from aiter.ops.mha import fmha_fwd_mxfp8_paged_split_kv
+from aiter.ops.mha import _fmha_paged_cu_count, fmha_fwd_mxfp8_paged_split_kv
 from aiter.ops.triton.attention import unified_attention as ua_mod
 
 FP8 = dtypes.fp8
@@ -438,30 +437,11 @@ def _record_paths():
         setattr(ua_mod, nm, wrap)
 
 
-def asm_launch_info(s, cus):
-    """The paged launch for the table: split-KV from the wrapper's rule
-    (fmha_fwd_mxfp8_paged_split_kv), the rest as asm_fmha_fwd_mxfp8.cu picks it."""
-    t256, t128 = -(-s.seqlen_q // 256), -(-s.seqlen_q // 128)
-    pairs = s.hq * s.batch
-
-    def rounds(t):
-        return -(-t * pairs // cus)
-
-    s_sk = fmha_fwd_mxfp8_paged_split_kv(
-        cus, pairs, s.seqlen_q, max(s.kv_lens), s.window_left
+def asm_split_kv(s, cus):
+    """S of the ASM call from the wrapper's split-KV rule (0: no split)."""
+    return fmha_fwd_mxfp8_paged_split_kv(
+        cus, s.hq * s.batch, s.seqlen_q, max(s.kv_lens), s.window_left
     )
-    if s_sk:
-        return 256, f"split-KV S={s_sk}", s_sk * pairs
-    if rounds(t128) == rounds(t256):
-        return 128, "unpaired", t128 * pairs
-    if t256 >= 2:
-        if not s.uniform:
-            if t256 % 2 == 0 and t256 // 2 * pairs >= 3 * cus:
-                return 256, "paired", t256 // 2 * pairs
-            return 256, "unpaired", t256 * pairs
-        S = min(t256, math.lcm(pairs, cus) // pairs)
-        return 256, f"multi-pass S={S}", S * pairs
-    return 256, "unpaired", t256 * pairs
 
 
 def make_call(cfg, d):
@@ -623,7 +603,7 @@ def environment():
         "host": platform.node(),
         "gpu": torch.cuda.get_device_name(0),
         "gcn_arch": get_gfx_runtime(),
-        "cus": torch.cuda.get_device_properties(0).multi_processor_count,
+        "cus": _fmha_paged_cu_count(torch.device("cuda", torch.cuda.current_device())),
         "visible_devices": os.environ.get(
             "HIP_VISIBLE_DEVICES", os.environ.get("CUDA_VISIBLE_DEVICES", "")
         ),
@@ -678,9 +658,7 @@ FIELDS = [
     "ref_bad_frac",
     "asm_max_abs",
     "asm_mean_abs",
-    "asm_tile_q",
-    "asm_launch",
-    "asm_wgs",
+    "asm_split_kv",
     "cus",
     "error",
 ]
@@ -769,9 +747,9 @@ def _bench_shape(s, cfgs, args, cus, flush, wr):
     """Times every config on one shape and writes its CSV rows."""
     t0 = time.time()
     flops = shape_flops(s)
-    tile_q, launch, wgs = asm_launch_info(s, cus)
+    split_kv = asm_split_kv(s, cus)
     print(
-        f"== {s.group}: {s.name}  ({flops / 1e9:.1f} GFLOP; asm tile {tile_q} {launch} {wgs} WGs)",
+        f"== {s.group}: {s.name}  ({flops / 1e9:.1f} GFLOP; asm split-KV S={split_kv})",
         flush=True,
     )
     d = ShapeData(s)
@@ -795,9 +773,7 @@ def _bench_shape(s, cfgs, args, cus, flush, wr):
             "page": cfg.page,
             "layout": cfg.layout,
             "gflop": round(flops / 1e9, 3),
-            "asm_tile_q": tile_q,
-            "asm_launch": launch,
-            "asm_wgs": wgs,
+            "asm_split_kv": split_kv,
             "cus": cus,
             "error": "",
         }

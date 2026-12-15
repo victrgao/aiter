@@ -1129,9 +1129,9 @@ def fmha_fwd_mxfp8_asm(
     q: Tensor,
     k: Tensor,
     v: Tensor,
-    q_scale: Tensor,
-    k_scale: Tensor,
-    v_scale: Tensor,
+    q_scale: Tensor | float | None,
+    k_scale: Tensor | float | None,
+    v_scale: Tensor | float | None,
     softmax_scale: float | None = None,
     is_causal: bool = False,
     return_lse: bool = False,
@@ -1151,7 +1151,8 @@ def fmha_fwd_mxfp8_asm(
         q: (batch, seqlen_q, nheads, hdim_q) fp8 (e4m3), bhsd memory layout
         k: (batch, seqlen_k, nheads_k, hdim_q) fp8 (e4m3), bhsd memory layout
         v: (batch, seqlen_k, nheads_k, hdim_v) fp8 (e4m3), bhsd memory layout
-        q_scale/k_scale/v_scale: float8_e8m0fnu micro-scaling descale buffers.
+        q_scale/k_scale/v_scale: float8_e8m0fnu micro-scaling descale buffers
+            (paged mode: per-tensor Python floats, see below).
         softmax_scale: softmax scaling; defaults to hdim_q ** -0.5.
         is_causal: causal masking (requires seqlen_q == seqlen_k).
         return_lse: whether the returned lse contents are meaningful.

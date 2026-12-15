@@ -326,6 +326,12 @@ PAGED_SPLIT_KV_CASES = [
     (1, 256, 8192, -1, False, 128, 16),
     (2, 512, 30000, -1, False, 16, 2),
     (1, 1024, 20000, 4999, False, 32, 4),
+    # S follows max_seqlen_k: first-prefill members (q == kv) and short ones
+    # leave most of their KV partials empty, which the merge must skip.
+    (3, 256, 16384, -1, (256, 16384, 1300), 16, 2),
+    (2, 512, 30000, -1, (512, 30000), 32, 4),
+    (4, 256, 12000, -1, (12000, 256, 257, 511), 16, 2),
+    (3, 1024, 20000, 4999, (20000, 1024, 6000), 16, 2),
 ]
 # First prefills (seqlen_q == seqlen_k, rows that see only a few keys), 1-token
 # chunks and windows below 64 (window_left 0 keeps only the diagonal key):
@@ -408,7 +414,10 @@ def check_paged_o(ref_out, out, msg, row_inputs):
 
 
 def paged_seqlens_k(batch, seqlen_k, varlen_k):
-    """Per-sequence KV lengths of a paged case."""
+    """Per-sequence KV lengths of a paged case; varlen_k may also list them."""
+    if isinstance(varlen_k, (list, tuple)):
+        assert len(varlen_k) == batch and max(varlen_k) == seqlen_k
+        return list(varlen_k)
     delta = PAGED_VARLEN_DELTA if varlen_k else 0
     return [seqlen_k - b * delta for b in range(batch)]
 
@@ -417,7 +426,8 @@ def paged_case_ok(batch, seqlen_q, seqlen_k, varlen_k):
     """Varlen cases need two different lengths, the shortest still >= seqlen_q."""
     if not varlen_k:
         return True
-    return batch >= 2 and min(paged_seqlens_k(batch, seqlen_k, True)) >= seqlen_q
+    seqlens_k = paged_seqlens_k(batch, seqlen_k, varlen_k)
+    return batch >= 2 and min(seqlens_k) >= seqlen_q
 
 
 def paged_kv_cache(k_pool, v_pool, block_table, seqlens_k):
@@ -539,27 +549,14 @@ def paged_row_inputs(q_bhsd, k_pool, v_pool, block_table, seqlens_k, window_left
     return row
 
 
-def paged_launch(
-    batch, seqlen_q, seqlen_k, window_left, nheads=PAGED_HEADS, varlen_k=False
-):
-    """(Q tile rows, launch) of the call, for the summary table. Split-KV comes from
-    the wrapper's own rule; the rest mirrors asm_fmha_fwd_mxfp8.cu for display."""
+def paged_split_kv(batch, seqlen_q, seqlen_k, window_left, nheads=PAGED_HEADS):
+    """S of the call from the wrapper's split-KV rule (0: no split)."""
     from aiter.ops.mha import _fmha_paged_cu_count, fmha_fwd_mxfp8_paged_split_kv
 
     cus = _fmha_paged_cu_count(torch.device("cuda", torch.cuda.current_device()))
-    t256, t128 = -(-seqlen_q // 256), -(-seqlen_q // 128)
-    pairs = nheads * batch
-    s_sk = fmha_fwd_mxfp8_paged_split_kv(cus, pairs, seqlen_q, seqlen_k, window_left)
-    if s_sk:
-        return 256, f"split-KV S={s_sk}"
-    if -(-t128 * pairs // cus) == -(-t256 * pairs // cus):
-        return 128, "unpaired"
-    if t256 >= 2 and varlen_k:
-        paired = t256 % 2 == 0 and t256 // 2 * pairs >= 3 * cus
-        return 256, "paired" if paired else "unpaired"
-    if t256 >= 2:
-        return 256, f"multi-pass S={min(t256, np.lcm(pairs, cus) // pairs)}"
-    return 256, "unpaired"
+    return fmha_fwd_mxfp8_paged_split_kv(
+        cus, nheads * batch, seqlen_q, seqlen_k, window_left
+    )
 
 
 @benchmark()
@@ -683,10 +680,8 @@ def test_fmha_fwd_mxfp8_paged(
         assert torch.equal(out_r.view(torch.int16), out.view(torch.int16))
         assert torch.equal(lse_r, lse)
 
-    tile_q, launch = paged_launch(
-        batch, seqlen_q, seqlen_k, window_left, nheads, varlen_k
-    )
-    split = launch.startswith("split-KV")
+    split_kv = paged_split_kv(batch, seqlen_q, seqlen_k, window_left, nheads)
+    split = split_kv > 0
     # A call on a fresh stream creates that stream's split-KV workspace only when
     # the wrapper's rule splits the KV, and reproduces the result.
     from aiter.ops import mha as mha_ops
@@ -701,15 +696,16 @@ def test_fmha_fwd_mxfp8_paged(
         _, lse_s = call(out_g)
     torch.cuda.current_stream().wait_stream(side)
     torch.cuda.synchronize()
-    assert (ws_key in mha_ops._FMHA_PAGED_SPLIT_WS) == split, launch
+    assert (ws_key in mha_ops._FMHA_PAGED_SPLIT_WS) == split, split_kv
     assert torch.equal(out_g.view(torch.int16), out.view(torch.int16))
     assert torch.equal(lse_s, lse)
     if split:
         # The C++ entry launched the split-KV object: it rewrites the O partials
-        # of the workspace (poisoned here), and the result stays the same.
+        # of the workspace (poisoned here, on the stream that owns it), and the
+        # result stays the same.
         o_ws = mha_ops._FMHA_PAGED_SPLIT_WS[ws_key][0]
-        o_ws.fill_(0xFF)
         with torch.cuda.stream(side):
+            o_ws.fill_(0xFF)
             _, lse_s = call(out_g)
         torch.cuda.synchronize()
         assert not bool((o_ws == 0xFF).all()), "split-KV object not run"
@@ -760,8 +756,7 @@ def test_fmha_fwd_mxfp8_paged(
     )
     return {
         "gfx": get_gfx_runtime(),
-        "tile_q": tile_q,
-        "launch": launch,
+        "split_kv": split_kv,
         "asm us": us,
         "asm TFLOPS": flops / us / 1e6,
         "asm TB/s": nbytes / us / 1e6,
@@ -910,18 +905,8 @@ def test_fmha_fwd_mxfp8_paged_varlen_q(nheads, nheads_k, window_left, seqs):
         q_pos = torch.arange(n - sq, n)
         first_key = (q_pos - window_left).clamp(min=0) if window_left >= 0 else 0
         valid_pairs += int((q_pos + 1 - first_key).sum())
-    cus = torch.cuda.get_device_properties(0).multi_processor_count
-    t256, t128 = -(-max(q_lens) // 256), -(-max(q_lens) // 128)
-    pairs = nheads * batch
-    if -(-t128 * pairs // cus) == -(-t256 * pairs // cus):
-        tile_q, launch = 128, "unpaired"
-    else:
-        paired = t256 >= 2 and window_left >= 0
-        tile_q, launch = 256, "paired" if paired else "unpaired"
     return {
         "gfx": get_gfx_runtime(),
-        "tile_q": tile_q,
-        "launch": launch,
         "asm us": us,
         "asm TFLOPS": nheads * valid_pairs * 4 * 64 / us / 1e6,
         "asm err": err,
@@ -1181,15 +1166,17 @@ def test_fmha_fwd_mxfp8_paged_rejects_invalid_args():
         raise AssertionError(f"split_kv={split_kv} was accepted")
 
 
-# Bounded pytest selection for the MI450 manifest (.github/test-manifests): every
-# launch mode once (multi-pass, per-batch KV lengths with a window, 128-row tiles,
-# a 2-row chunk, split-KV) plus every first-prefill / short-window case.
+# Bounded pytest selection for gfx1250 B0+ runs: every launch mode once
+# (multi-pass, per-batch KV lengths with a window, 128-row tiles, a 2-row chunk,
+# split-KV with and without short members) plus every first-prefill /
+# short-window case.
 PAGED_CI_CASES = [
     (3, 1300, 5000, -1, False, 128, 16),
     (3, 1300, 5000, 2047, True, 128, 16),
     (1, 256, 2048, 299, False, 32, 4),
     (2, 2, 129, -1, False, 128, 16),
     *PAGED_SPLIT_KV_CASES[:2],
+    *PAGED_SPLIT_KV_CASES[-4:],
     *PAGED_SHORT_ROW_CASES,
 ]
 PAGED_VARLEN_Q_CI_CASES = [PAGED_VARLEN_Q_CASES[2], *PAGED_VARLEN_Q_CASES[-5:]]
