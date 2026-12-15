@@ -1112,6 +1112,15 @@ def main():
     test_fmha_fwd_mxfp8_paged_rejects_invalid_args()
 
 
+# gfx1250 B0+: the paged objects are gated off MI450 A0 like the other gfx1250
+# ASM kernels (#7779), so the pytest entries below stay out of the MI450 manifests.
+_requires_gfx1250 = pytest.mark.skipif(
+    get_gfx_runtime() not in SUPPORTED_GFX or not is_gfx1250_asm_supported(),
+    reason="gfx1250 B0+ ASM kernels",
+)
+
+
+@_requires_gfx1250
 def test_fmha_fwd_mxfp8_paged_rejects_invalid_args():
     """K/V that are not kv_cache[:, 0] / kv_cache[:, 1] of one head_major cache,
     tensor descales (they would sync the device), and a split-KV S the object
@@ -1180,12 +1189,6 @@ PAGED_CI_CASES = [
     *PAGED_SHORT_ROW_CASES,
 ]
 PAGED_VARLEN_Q_CI_CASES = [PAGED_VARLEN_Q_CASES[2], *PAGED_VARLEN_Q_CASES[-5:]]
-# gfx1250 B0+: the paged objects are gated off MI450 A0 like the other gfx1250
-# ASM kernels (#7779), so these stay out of the MI450 manifests.
-_requires_gfx1250 = pytest.mark.skipif(
-    get_gfx_runtime() not in SUPPORTED_GFX or not is_gfx1250_asm_supported(),
-    reason="gfx1250 B0+ ASM kernels",
-)
 
 
 @_requires_gfx1250
